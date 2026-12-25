@@ -155,6 +155,19 @@ checkpoint's float32 precision:
 MLX_AUDIO_BREEZE_CODEC_DTYPE=float32 mlx_audio.server
 ```
 
+## Large batches on a full GPU
+
+`batch_generate(..., compact_kv=True)` resizes the KV cache one block at a
+time. The output stays the same, and the memory peak is lower and does not
+depend on host speed. It waits for the GPU at every resize, which cost about
+3% on an RTX 5070 under WSL and nothing measurable on an RTX 5090 under Linux.
+
+`kv_fits=callable` is optional. It gets a size in bytes and returns whether
+that much can be allocated now. Blocks that do not fit are parked in host
+memory (up to 4 GiB). If that is not enough, the call raises
+`mlx_audio.lm.models.compact_kv.KVNoRoom` before it yields any row, and the
+batch can be retried with fewer rows.
+
 ## License
 
 The Breeze source code used as a reference is Apache-2.0, but the model weights, derivatives, and

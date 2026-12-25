@@ -13,7 +13,7 @@ import re
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Generator, Optional, Union
+from typing import Any, Callable, Dict, Generator, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,6 +22,7 @@ from mlx.utils import tree_flatten
 from mlx_audio.lm.models import llama, qwen3
 from mlx_audio.lm.models.base import create_attention_mask, scaled_dot_product_attention
 from mlx_audio.lm.models.cache import BatchKVCache, KVCache
+from mlx_audio.lm.models.compact_kv import grow, keep_rows, needs_growth
 from mlx_audio.lm.models.rope_utils import initialize_rope
 from mlx_audio.lm.sample_utils import make_sampler
 from mlx_audio.tts.models.base import BatchGenerationResult, GenerationResult
@@ -1874,6 +1875,8 @@ class Model(nn.Module):
         stream: bool = False,
         verbose: bool = False,
         sync_steps: int = 4,
+        compact_kv: bool = False,
+        kv_fits: Optional[Callable[[int], bool]] = None,
         **_: object,
     ) -> Generator[BatchGenerationResult, None, None]:
         """Generate several independent utterances in one batched decode.
@@ -1901,6 +1904,13 @@ class Model(nn.Module):
         row order after the whole batch has finished.  With the same
         ``seed`` a batch is reproducible, but sampled rows do not reproduce
         the random stream of separate ``generate`` calls.
+
+        ``compact_kv`` grows and compacts the backbone cache one K or V block
+        at a time (see ``mlx_audio.lm.models.compact_kv``): the same output
+        with a lower and steadier memory peak.  ``kv_fits(size)`` may then
+        report whether ``size`` bytes can be allocated; blocks that do not
+        fit are parked in host memory, or ``KVNoRoom`` is raised before the
+        first row is yielded.
         """
         if stream:
             raise ValueError("Breeze batch_generate does not support streaming.")
@@ -1914,6 +1924,8 @@ class Model(nn.Module):
             raise ValueError("repetition_penalty must be positive.")
         if cfg_scale is not None and not math.isfinite(cfg_scale):
             raise ValueError("cfg_scale must be finite.")
+        if kv_fits is not None and not compact_kv:
+            raise ValueError("kv_fits requires compact_kv=True.")
         if isinstance(texts, str):
             texts = [texts]
         texts = list(texts)
@@ -1943,6 +1955,10 @@ class Model(nn.Module):
         hidden, cache, uncond_owner = self._batch_prefill(
             texts, voices, instructs, ref_audios, ref_texts, use_cfg
         )
+        if compact_kv:
+            # the pending prefill still refers to the K/V blocks: a prompt that
+            # fills its last cache step exactly is resized before the first step
+            mx.eval(hidden)
 
         # ``active`` lists the original row of each conditional cache row;
         # ``active_uncond`` the original row of each unconditional cache row.
@@ -2013,6 +2029,8 @@ class Model(nn.Module):
             if penalize:
                 seen = seen | (vocab_ids == first[:, None])
             inputs = frame if expand_index is None else frame[expand_index]
+            if compact_kv and needs_growth(cache[0], 1):
+                grow(cache, 1, kv_fits)
             hidden = self.backbone_model(input_ids=inputs[:, None, :], cache=cache)[
                 :, -1, :
             ]
@@ -2057,8 +2075,11 @@ class Model(nn.Module):
                 rows + j for j, row in enumerate(active_uncond) if row in kept_rows
             ]
             cache_keep = mx.array(keep + keep_uncond, dtype=mx.int32)
-            for layer_cache in cache:
-                layer_cache.filter(cache_keep)
+            if compact_kv:
+                keep_rows(cache, cache_keep, kv_fits)
+            else:
+                for layer_cache in cache:
+                    layer_cache.filter(cache_keep)
             hidden = hidden[cache_keep]
             if penalize:
                 seen = seen[mx.array(keep, dtype=mx.int32)]
