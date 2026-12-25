@@ -152,3 +152,35 @@ def test_batch_generate_output_does_not_change(cpu, monkeypatch, guarded):  # no
 def test_probe_needs_compact_kv(cpu):  # noqa: F811
     with pytest.raises(ValueError, match="compact_kv"):
         list(_model(0).batch_generate(["a"], kv_fits=lambda size: True))
+
+
+def test_growth_before_the_first_step_releases_the_prefill(
+    cpu, monkeypatch
+):  # noqa: F811
+    # a cache step of 1 leaves no spare position after the prefill
+    module = "mlx_audio.tts.models.breeze_tts.breeze_tts"
+    monkeypatch.setattr(f"{module}.BACKBONE_CACHE_STEP", 1)
+    freed, original = [], compact_kv.grow
+
+    def grow(caches, n, fits):
+        if not freed:
+            size, old = caches[0].keys.nbytes, []
+
+            def refuse_once(_):
+                old.append(mx.get_active_memory())
+                return len(old) > 1
+
+            assert original(caches, n, refuse_once) == 1
+            freed.append((old[0] - old[1], size))
+            return 1
+        return original(caches, n, fits)
+
+    monkeypatch.setattr(f"{module}.grow", grow)
+    options = dict(cfg_scale=3.0, temperature=0, max_tokens=3)
+    expected, codes = _batch(_model(0), ROWS, mx.ones((20,)), **options)
+    results, actual = _batch(
+        _model(0), ROWS, mx.ones((20,)), compact_kv=True, **options
+    )
+    assert actual == codes
+    ((released, size),) = freed
+    assert released >= size

@@ -1955,6 +1955,10 @@ class Model(nn.Module):
         hidden, cache, uncond_owner = self._batch_prefill(
             texts, voices, instructs, ref_audios, ref_texts, use_cfg
         )
+        if compact_kv:
+            # the pending prefill still refers to the K/V blocks: a prompt that
+            # fills its last cache step exactly is resized before the first step
+            mx.eval(hidden)
 
         # ``active`` lists the original row of each conditional cache row;
         # ``active_uncond`` the original row of each unconditional cache row.
